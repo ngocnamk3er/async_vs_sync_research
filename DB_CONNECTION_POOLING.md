@@ -114,3 +114,138 @@ Dùng dashboard `/viz` (đã xây ở phần trước của project) để đo s
 | Không tách limiter, dùng chung pool 40 mặc định | Rủi ro 2-tầng-xếp-hàng — nên tránh |
 
 **Câu trả lời ngắn gọn nhất:** không tính pool DB theo tổng 40+20. Nếu dùng driver sync, tách 1 `CapacityLimiter` riêng cho DB bằng đúng `pool_size` thật, độc lập hoàn toàn với threadpool tổng quát. Tốt nhất vẫn là chuyển hẳn sang driver async để loại bỏ toàn bộ vấn đề phối hợp thread/pool này.
+
+---
+
+## 6. Ví dụ cụ thể: DB cho phép 150 connection, có 300 request cùng lúc — có phải đợi nhau không?
+
+**Có — đây là hành vi cố ý của pool, không phải lỗi.**
+
+```
+DB/pool có 150 "chỗ"
+300 request cùng lúc cần dùng DB
+        ↓
+150 request đầu → được cấp connection ngay → chạy query
+150 request còn lại → XẾP HÀNG chờ, tới khi 1 trong 150 connection đang dùng được TRẢ LẠI
+```
+
+Không phải "150 xong hết rồi 150 kia mới chạy" theo đợt cứng nhắc — thực tế **liên tục**: hễ có 1 connection bất kỳ trong 150 vừa trả lại, request đầu hàng đợi được cấp ngay. (Chỉ khi tất cả 300 request tới cùng lúc VÀ mỗi query mất đúng cùng khoảng thời gian mới thấy rõ hiện tượng "2 đợt" — y hệt thí nghiệm 41 request `/sync` vào threadpool 40 đã làm ở phần đầu báo cáo.)
+
+### Chờ theo kiểu nào phụ thuộc driver
+
+| | Driver sync (qua thread) | Driver async |
+|---|---|---|
+| Request đang chờ | **Thread xử lý nó bị block** (đứng im chờ `pool.getconn()`), chiếm 1 slot threadpool anyio/executor suốt lúc chờ | Chỉ `await pool.acquire()` — không tốn thread/OS resource |
+| Hệ quả | Thread bị "kẹt" vô ích → góp phần threadpool tổng quát bão hoà sớm hơn | Chỉ DB pool bị nghẽn, không lan sang tầng thread |
+
+### Không chờ vô hạn — có timeout
+
+Hầu hết pool có tham số timeout (SQLAlchemy: `pool_timeout`, asyncpg: `timeout` khi `acquire()`). Quá thời gian đó mà chưa có connection trống → ném exception (`TimeoutError`...), thường trả về lỗi 500 cho client — không phải treo mãi mãi.
+
+---
+
+## 7. Pool DB do AI quy định — không phải FastAPI/uvicorn
+
+FastAPI/Starlette/anyio/asyncio/uvicorn **không biết gì về DB cả**. Pool được quyết định bởi 3 lớp hoàn toàn tách biệt:
+
+```
+FastAPI/Starlette/anyio/asyncio/uvicorn   → KHÔNG liên quan gì tới DB pool
+            │
+            ▼ (bạn tự chọn cài, tự gọi trong code)
+Thư viện driver/ORM (psycopg_pool, asyncpg, SQLAlchemy...)
+            → VIẾT RA cơ chế pool, có sẵn giá trị default nếu không set
+            │
+            ▼ (bạn tự truyền tham số)
+min_size / max_size / pool_size   → BẠN quyết định con số cụ thể
+            │
+            ▼ (bị giới hạn bởi)
+max_connections của DB server   → DBA/admin quyết định trần cứng, không vượt được
+```
+
+**Ví dụ thật từ project Jarvis** (`app/db/connection.py`):
+```python
+pool = AsyncConnectionPool(
+    conninfo=settings.DATABASE_URL,
+    open=False,
+    kwargs={"autocommit": True},
+    # không truyền min_size/max_size → dùng mặc định của chính psycopg_pool
+)
+```
+Kiểm tra source `psycopg_pool` (`pool_async.py`):
+```python
+min_size: int = 4
+max_size: int | None = None   # nếu None → tự set max_size = min_size
+```
+→ Vì Jarvis không cấu hình gì thêm, **pool DB thật sự hiện tại chỉ có tối đa 4 connection** — hoàn toàn do default của thư viện `psycopg_pool` quyết định, không liên quan gì đến 40/20 thread đã bàn.
+
+---
+
+## 8. Nhiều process — DB không tự chia trần cho bạn
+
+`max_connections` là **tổng số đếm chung** của DB cho **mọi nguồn** kết nối tới — DB không biết và không quan tâm bạn chạy mấy process.
+
+```
+DB: max_connections = 150   (cố định)
+App chạy: --workers 4       (4 process riêng biệt, mỗi process 1 pool riêng)
+
+Nếu mỗi process TỰ Ý đặt pool_size = 150 (nghĩ "DB cho phép 150 mà"):
+   4 process × 150 = tổng nhu cầu 600 >> 150 DB có
+
+→ Một số process/request nhận LỖI CỨNG ngay lập tức:
+   "FATAL: sorry, too many clients already"
+   — KHÔNG PHẢI xếp hàng êm đẹp như CapacityLimiter, mà là lỗi thẳng.
+```
+
+**Bạn phải tự chia:** `150 ÷ 4 process ≈ 35-37 mỗi process` (trừ hao cho app/service khác cùng dùng DB). Không có cơ chế nào tự động làm việc này giùm bạn.
+
+### Giải pháp bền vững hơn: connection pooler trung gian (PgBouncer...)
+
+```
+4 process (mỗi process pool nội bộ nhỏ, vd 20)
+        │
+        ▼
+   PgBouncer (1 pooler trung gian, giữ ĐÚNG 1 pool tới DB thật, vd 100)
+        │
+        ▼
+   PostgreSQL (max_connections=150)
+```
+PgBouncer/pgpool/RDS Proxy đứng giữa app và DB, gộp connection từ mọi process/instance thành 1 pool duy nhất tới DB thật — loại bỏ nhu cầu tự tính `max_connections ÷ số process` bằng tay.
+
+---
+
+## 9. Cách tăng `max_connections` của DB
+
+### PostgreSQL
+```bash
+# Sửa postgresql.conf
+max_connections = 300
+
+# Hoặc qua SQL (vẫn cần restart)
+ALTER SYSTEM SET max_connections = 300;
+
+sudo systemctl restart postgresql   # max_connections KHÔNG reload được, bắt buộc restart
+```
+Kiểm tra: `SHOW max_connections;` / `SELECT count(*) FROM pg_stat_activity;`
+
+### MySQL/MariaDB
+```sql
+SET GLOBAL max_connections = 300;   -- tạm thời, mất khi restart
+```
+```ini
+# my.cnf — vĩnh viễn
+[mysqld]
+max_connections = 300
+```
+Kiểm tra: `SHOW VARIABLES LIKE 'max_connections';`
+
+### ⚠️ Không miễn phí — mỗi connection tốn RAM thật trên DB server
+
+Tăng `max_connections` mà không tăng RAM tương ứng → DB có thể **hết bộ nhớ (OOM)** hoặc chậm hẳn do tranh chấp tài nguyên giữa các connection. Nguyên tắc PostgreSQL: `shared_buffers ≈ 25% RAM server`, tăng kèm khi tăng `max_connections`.
+
+### DB trên cloud (RDS, Cloud SQL...)
+
+Không sửa file config trực tiếp — phải qua **Parameter Group** (AWS) / **Database Flags** (GCP). Nhiều dịch vụ managed **tự tính `max_connections` theo RAM instance** (RDS PostgreSQL: `LEAST(DBInstanceClassMemory/9531392, 5000)`) — muốn tăng thật sự thường phải **nâng cấp instance** (nhiều RAM hơn), không chỉ đổi 1 con số.
+
+### Thay vì tăng mãi `max_connections` → dùng pooler (mục 8)
+
+Tăng vô hạn sẽ đụng trần RAM server thật; pooler cho phép hàng nghìn "connection ảo" phía app dùng chung 1 số ít connection thật tới DB — giải pháp bền vững hơn nhiều so với liên tục tăng con số cứng.

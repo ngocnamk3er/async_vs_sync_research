@@ -139,6 +139,98 @@ Thay vì chỉ đọc lý thuyết, project này có sẵn dashboard real-time (
 
 ---
 
+## 9. So sánh với Django (ASGI, bản mới) — cùng nguyên tắc, khác thư viện thực thi
+
+Đã cài trực tiếp Django 6.0.6 + `asgiref` để đọc source thật (không suy đoán), xác nhận Django **không giống 100%** FastAPI dù cùng ý tưởng.
+
+### 9.1. Django cổ điển (WSGI) — hoàn toàn khác, không có gì trong bài này cả
+
+Không event loop, không `anyio`/`asgiref`, không threadpool kiểu 40/20. Model thuần: Gunicorn fork N process, mỗi process xử lý **đúng 1 request tại 1 thời điểm, chạy tuần tự** — vì bản thân code vốn đã đồng bộ 100%, không cần offload gì.
+
+### 9.2. Django ASGI (3.1+) — có event loop, nhưng dùng `asgiref`, không dùng `anyio`
+
+```
+Django      → view, ORM, middleware
+    │ gọi
+    ▼
+asgiref     → sync_to_async / async_to_sync (KHÁC anyio, do team Django viết riêng)
+    │ chạy trên
+    ▼
+asyncio     → event loop thật (main thread) — Django ASGI vẫn chạy trên chính asyncio giống FastAPI
+    │ được điều khiển bởi
+    ▼
+uvicorn/daphne/hypercorn  → bất kỳ ASGI server nào, Django không kén như đôi khi tưởng
+```
+
+### 9.3. Cùng 1 nguyên tắc cốt lõi: chỉ tạo thread khi callback là SYNC
+
+Xác nhận qua source — **cả 2 framework đều check `iscoroutinefunction`/`is_async_callable` trước khi quyết định có cần thread hay không**:
+
+```python
+# Starlette — routing.py
+f = func if is_async_callable(func) else functools.partial(run_in_threadpool, func)
+
+# Django — core/handlers/base.py (_get_response_async)
+if not iscoroutinefunction(wrapped_callback):
+    wrapped_callback = sync_to_async(wrapped_callback, thread_sensitive=True)
+```
+
+Nếu view/endpoint là `async def` → chạy thẳng trên event loop, **0 thread phụ**, ở cả 2 framework. Chỉ khi phát hiện là `def` (sync) mới cần "mượn" 1 thread — vì code sync bắt buộc phải chặn 1 thread nào đó, không thể chạy trên event loop mà không block nó.
+
+### 9.4. Khác biệt thật sự: LẤY thread từ đâu
+
+| | Starlette (`anyio`) | Django (`asgiref`) |
+|---|---|---|
+| Phạm vi pool | 1 pool **40 thread dùng chung cho TOÀN APP** | 1 thread **MỚI riêng cho MỖI request** |
+| Cơ chế | `CapacityLimiter(40)` | `ThreadSensitiveContext()` — bọc quanh mỗi request trong `ASGIHandler.__call__`, cache 1 `ThreadPoolExecutor(max_workers=1)` theo từng context |
+| Có giới hạn concurrency không | **Có** — request thứ 41 phải xếp hàng | **Không có** — không giới hạn số thread được tạo, mỗi request luôn có thread riêng ngay |
+| Trong 1 request, nhiều lệnh sync có song song được không | Có thể (nếu tách nhiều task) | **Không** — cố tình serialize (`thread_sensitive=True` mặc định) để an toàn cho ORM/SQLite |
+| Rủi ro | Request thứ 41+ phải chờ (tăng latency) | **Không giới hạn thread sinh ra** → tải cao có thể tạo hàng trăm/nghìn thread cùng lúc → tốn RAM, rủi ro sập máy thay vì "xếp hàng an toàn" |
+
+Xác nhận `ThreadSensitiveContext` được tạo mới cho MỖI request (không phải 1 thread chung cho cả app):
+```python
+# django/core/handlers/asgi.py — ASGIHandler.__call__
+async def __call__(self, scope, receive, send):
+    async with ThreadSensitiveContext():      # context MỚI cho MỖI request
+        await self.handle(scope, receive, send)
+```
+
+**Lý do Django chọn "1 thread/request" thay vì pool dùng chung:** comment trong chính source `asgiref/sync.py` giải thích — ORM Django (đặc biệt SQLite) **lịch sử không thread-safe** nếu bị gọi xen kẽ từ nhiều thread khác nhau trong cùng 1 chuỗi request logic. Nên `asgiref` chọn phương án an toàn: mọi lệnh sync trong 1 request đều dồn về đúng 1 thread, đổi lại **không có van an toàn** chống việc tạo quá nhiều thread khi tải cao (khác hẳn triết lý `CapacityLimiter(40)` của anyio — chấp nhận xếp hàng để đổi lấy an toàn tài nguyên).
+
+### 9.5. "Async ORM" của Django (`aget`, `acreate`...) không phải async thật
+
+```python
+# django/db/models/query.py — Django 6.0.6
+async def aget(self, *args, **kwargs):
+    return await sync_to_async(self.get)(*args, **kwargs)      # chỉ là wrapper quanh hàm SYNC
+
+async def acreate(self, **kwargs):
+    return await sync_to_async(self.create)(**kwargs)           # y hệt
+```
+Các hàm `aget()`/`acreate()` (thêm từ Django 4.1+) **không gọi driver DB bất đồng bộ thật** — vẫn là `sync_to_async` bọc quanh hàm sync vốn có, tức là vẫn cần 1 thread phụ đứng sau (theo đúng cơ chế "1 thread/request" ở mục 9.4). Khác hẳn FastAPI dùng `asyncpg`/SQLAlchemy async engine — đó mới là I/O bất đồng bộ thật, không cần thread nào.
+
+### 9.6. Event loop có còn cần thiết không, nếu dù gì cũng phải tạo thread cho code sync?
+
+**Có, rất cần** — vì thread chỉ được tạo **khi callback là sync** (mục 9.3), không phải luôn luôn:
+
+1. **Giữ nhiều connection đồng thời mà không tốn 1 thread/connection**: WebSocket, SSE, long-polling giữ connection mở hàng chục giây — nếu là WSGI cổ điển (không event loop), mỗi connection bắt buộc chiếm 1 thread/process suốt thời gian mở. Có event loop, connection đó chỉ là 1 coroutine `await`, gần như không tốn gì lúc rảnh.
+2. **Middleware, routing chạy trên event loop, không cần thread** — chỉ phần thực thi view/ORM sync mới bị đẩy sang thread; phần "vỏ" xung quanh không tốn thread nào.
+3. **View `async def` thật sự** (gọi `httpx.AsyncClient`, cache backend async...) chạy với **0 thread**, hưởng lợi y hệt FastAPI.
+
+### 9.7. Tổng kết Django vs FastAPI
+
+| | FastAPI/Starlette | Django ASGI |
+|---|---|---|
+| Có event loop (main thread) | Có | Có — giống nhau |
+| Thư viện bridge sync↔async | `anyio` | `asgiref` (khác thư viện, viết riêng bởi team Django) |
+| Chỉ tạo thread khi cần (callback sync) | Có | Có — **giống nhau về nguyên tắc** |
+| Phạm vi thread pool | 1 pool 40, dùng chung, có giới hạn | 1 thread mới/request, không dùng chung, **không giới hạn** |
+| ORM/DB "async" có async thật không | Có (nếu dùng `asyncpg`/SQLAlchemy async) | **Không** — `aget`/`acreate` vẫn là `sync_to_async` wrapper |
+
+**Kết luận:** Django ASGI và FastAPI/Starlette giống nhau ở **nguyên tắc nền tảng** (chỉ dùng thread khi code là sync, event loop chạy trên main thread) nhưng **khác nhau ở cách quản lý pool** (dùng chung có giới hạn vs riêng từng request không giới hạn) và **khác nhau ở mức độ "async thật"** của ORM (Django ORM vẫn core sync bên dưới, FastAPI có thể dùng driver async thật).
+
+---
+
 ## Tổng kết 1 câu
 
-**FastAPI và uvicorn không quản lý thread — chúng chỉ là 2 lớp "khách hàng" gọi lại các cơ chế đã có sẵn từ `anyio`(threadpool 40, để portable qua asyncio/trio) và thư viện chuẩn `asyncio`/`concurrent.futures` (event loop + threadpool 20).**
+**FastAPI và uvicorn không quản lý thread — chúng chỉ là 2 lớp "khách hàng" gọi lại các cơ chế đã có sẵn từ `anyio`(threadpool 40, để portable qua asyncio/trio) và thư viện chuẩn `asyncio`/`concurrent.futures` (event loop + threadpool 20). Django ASGI đi theo đúng nguyên tắc "chỉ cần thread khi code sync" giống hệt, nhưng dùng thư viện riêng (`asgiref`) với chiến lược pool khác hẳn: 1 thread mới cho mỗi request, không giới hạn, thay vì 1 pool 40 dùng chung có giới hạn.**
