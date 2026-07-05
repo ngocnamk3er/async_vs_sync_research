@@ -211,6 +211,30 @@
 
   <div class="card">
     <div class="card-head">
+      <div class="card-title">CPU-bound burst — bắn độc lập, chạy song song với ô trên</div>
+      <div class="card-sub">Test tranh chấp threadpool: bắn <code>/sync</code> ở ô trên gần đầy 40, rồi bắn <code>/cpu/sync</code> ở đây xem có phải xếp hàng không</div>
+    </div>
+    <div class="control-row">
+      <label>Endpoint CPU-bound
+        <select id="cpuEndpointSelect">
+          <option value="/cpu/sync">/cpu/sync — def, threadpool anyio (chung pool với /sync)</option>
+          <option value="/cpu/async-blocking">/cpu/async-blocking — anti-pattern, chặn event loop</option>
+          <option value="/cpu/async-offload">/cpu/async-offload — offload đúng cách (asyncio executor)</option>
+          <option value="/cpu-np/sync">/cpu-np/sync — numpy, def</option>
+          <option value="/cpu-np/async-blocking">/cpu-np/async-blocking — numpy, anti-pattern</option>
+          <option value="/cpu-np/async-offload">/cpu-np/async-offload — numpy, offload</option>
+        </select>
+      </label>
+      <label>Số request đồng thời
+        <input type="number" id="cpuNInput" value="1" min="1" max="500">
+      </label>
+      <button id="cpuSendBtn">Bắn CPU-bound</button>
+    </div>
+    <div id="cpuResultBox" class="result-box" style="display:none"></div>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
       <div class="card-title">Probe request — kiểm tra phản hồi khi thread/event loop đang bị chiếm</div>
       <div class="card-sub">Bắn 1 request độc lập trong lúc ô trên đang chạy, xem nó có bị chậm lại không</div>
     </div>
@@ -360,6 +384,43 @@ sendBtn.addEventListener("click", async () => {
 
   sendBtn.disabled = false;
   sendBtn.textContent = "Bắn request";
+});
+
+// ── CPU-bound burst: panel riêng, chạy ĐỘC LẬP với panel trên (không đợi
+// nhau) — để bắn 2 loại tải cùng lúc, ví dụ /sync ở panel trên gần đầy 40
+// threadpool rồi /cpu/sync ở đây, xem chúng có tranh chấp chung pool không ──
+const cpuEndpointSelect = document.getElementById("cpuEndpointSelect");
+const cpuNInput = document.getElementById("cpuNInput");
+const cpuSendBtn = document.getElementById("cpuSendBtn");
+const cpuResultBox = document.getElementById("cpuResultBox");
+
+cpuSendBtn.addEventListener("click", async () => {
+  const endpoint = cpuEndpointSelect.value;
+  const n = Math.max(1, Math.min(500, parseInt(cpuNInput.value, 10) || 1));
+
+  cpuSendBtn.disabled = true;
+  cpuSendBtn.textContent = `Đang chạy ${n} request trên server...`;
+  cpuResultBox.style.display = "block";
+  cpuResultBox.textContent = `Server đang tự bắn ${n} request đồng thời tới ${endpoint}...`;
+
+  try {
+    const res = await fetch(`/viz/bench?endpoint=${encodeURIComponent(endpoint)}&n=${n}`, { cache: "no-store" });
+    const data = await res.json();
+    if (data.error) {
+      cpuResultBox.textContent = "Lỗi: " + data.error;
+    } else {
+      const sec = (s) => s.toFixed(3) + "s";
+      cpuResultBox.innerHTML =
+        `<b>${data.n} request → <code>${data.endpoint}</code></b> (server tự bắn qua httpx)<br>` +
+        `Tổng thời gian (toàn bộ ${data.n} request xong): <b>${sec(data.total_seconds)}</b><br>` +
+        `Min: ${sec(data.min)} · Median: ${sec(data.median)} · Avg: ${sec(data.avg)} · Max: ${sec(data.max)}`;
+    }
+  } catch (e) {
+    cpuResultBox.textContent = "Lỗi khi gọi /viz/bench: " + e;
+  }
+
+  cpuSendBtn.disabled = false;
+  cpuSendBtn.textContent = "Bắn CPU-bound";
 });
 
 // ── Probe request: bắn 1 request độc lập để kiểm tra xem nó có bị delay
