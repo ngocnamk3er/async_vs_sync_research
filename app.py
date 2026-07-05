@@ -26,15 +26,65 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 
 import asyncio
+import json
 import queue
 import time
 import threading
 
+import anyio
+import httpx
 import numpy as np
-from fastapi import FastAPI
-from fastapi.responses import StreamingResponse
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, StreamingResponse
+
+try:
+    # Internal anyio state that holds the actual worker Thread objects for the
+    # `def`-endpoint pool. Not public API, but this is a research/demo app —
+    # used here only to visualize real thread identities, not for logic.
+    from anyio._backends._asyncio import _threadpool_idle_workers, _threadpool_workers
+except ImportError:  # pragma: no cover - anyio internals moved/changed
+    _threadpool_workers = None
+    _threadpool_idle_workers = None
 
 app = FastAPI()
+
+_inflight = {"count": 0}           # total concurrent requests currently on the event loop
+_executor_active = {"busy": 0}     # requests that have SUBMITTED work and are awaiting the result
+                                    # (NOT the same as "currently running on a thread" — submit()
+                                    # never blocks, so this can exceed max_workers when the pool
+                                    # is saturated and extra work is queued internally)
+_executor_running = {"count": 0}   # requests whose work is ACTUALLY executing on a worker thread
+_executor_running_lock = threading.Lock()
+
+# uvicorn defaults to uvloop, whose Loop._default_executor is a Cython-level
+# attribute invisible to Python introspection (getattr returns nothing useful).
+# We create our own executor with the SAME default sizing asyncio would use,
+# and pass it explicitly instead of `None`, so /viz/status can inspect it
+# regardless of which event loop implementation is running.
+import concurrent.futures
+
+_default_executor = concurrent.futures.ThreadPoolExecutor(thread_name_prefix="asyncio")
+
+
+def _run_and_count(fn, *args):
+    """Runs ON the worker thread — only counts time actually executing, not queued."""
+    with _executor_running_lock:
+        _executor_running["count"] += 1
+    try:
+        return fn(*args)
+    finally:
+        with _executor_running_lock:
+            _executor_running["count"] -= 1
+
+
+@app.middleware("http")
+async def track_inflight(request, call_next):
+    _inflight["count"] += 1
+    try:
+        return await call_next(request)
+    finally:
+        _inflight["count"] -= 1
+
 
 WORK_SECONDS = 2   # simulated I/O time per chunk
 NUM_CHUNKS = 5     # number of chunks to stream
@@ -123,7 +173,11 @@ async def cpu_async_offload():
     like /cpu/sync.
     """
     loop = asyncio.get_event_loop()
-    await loop.run_in_executor(None, cpu_bound_work)
+    _executor_active["busy"] += 1
+    try:
+        await loop.run_in_executor(_default_executor, _run_and_count, cpu_bound_work)
+    finally:
+        _executor_active["busy"] -= 1
     return {"message": "cpu async-offload done"}
 
 
@@ -154,7 +208,11 @@ async def cpu_np_async_blocking():
 async def cpu_np_async_offload():
     """async def + run_in_executor, same offload pattern as /cpu/async-offload."""
     loop = asyncio.get_event_loop()
-    await loop.run_in_executor(None, numpy_bound_work)
+    _executor_active["busy"] += 1
+    try:
+        await loop.run_in_executor(_default_executor, _run_and_count, numpy_bound_work)
+    finally:
+        _executor_active["busy"] -= 1
     return {"message": "cpu-np async-offload done"}
 
 
@@ -224,6 +282,128 @@ def sse_sync_true():
         yield "data: [DONE]\n\n"
 
     return StreamingResponse(sync_gen(), media_type="text/event-stream")
+
+
+# ─────────────────────────────────────────────
+# 4. Live thread/pool visualizer
+# ─────────────────────────────────────────────
+
+@app.get("/viz")
+async def viz_page():
+    """Live dashboard: event loop, anyio threadpool, asyncio default executor."""
+    return FileResponse(os.path.join(os.path.dirname(__file__), "dashboard.html"))
+
+
+def _collect_viz_status() -> dict:
+    """Snapshot of every thread/pool backing this FastAPI process (sync, no I/O)."""
+    # anyio threadpool (used by every `def` endpoint, e.g. /sync, /cpu/sync)
+    limiter = anyio.to_thread.current_default_thread_limiter()
+    if _threadpool_workers is not None:
+        try:
+            workers = _threadpool_workers.get()
+        except LookupError:
+            workers = set()
+        try:
+            idle = _threadpool_idle_workers.get()
+        except LookupError:
+            idle = []
+        idle_idents = {w.ident for w in idle}
+        anyio_threads = [
+            {"id": w.ident, "name": w.name, "busy": w.ident not in idle_idents}
+            for w in sorted(workers, key=lambda w: w.ident or 0)
+        ]
+    else:
+        anyio_threads = []
+
+    # Our stand-in for asyncio's default executor (see comment near its creation:
+    # uvloop hides the real `_default_executor` from Python introspection).
+    executor_threads = list(getattr(_default_executor, "_threads", []) or [])
+    executor_max = _default_executor._max_workers
+
+    return {
+        "event_loop": {"in_flight": _inflight["count"]},
+        "anyio_pool": {
+            "total_tokens": int(limiter.total_tokens),
+            "spawned": len(anyio_threads),
+            "busy": sum(1 for t in anyio_threads if t["busy"]),
+            "threads": anyio_threads,
+        },
+        "executor_pool": {
+            "max_workers": executor_max,
+            "spawned": len(executor_threads),
+            "submitted": _executor_active["busy"],       # submitted, awaiting result (submit() never blocks)
+            "running": _executor_running["count"],       # actually executing on a thread right now
+            "queued": max(0, _executor_active["busy"] - _executor_running["count"]),  # submitted but waiting for a free thread
+            "threads": [
+                {"id": t.ident, "name": t.name}
+                for t in executor_threads
+                if t and t.is_alive()
+            ],
+        },
+    }
+
+
+@app.get("/viz/status")
+async def viz_status():
+    """One-off snapshot (handy for curl/testing). The dashboard itself uses /viz/stream."""
+    return _collect_viz_status()
+
+
+@app.get("/viz/stream")
+async def viz_stream():
+    """
+    SSE push feed for the live dashboard — server sends a fresh snapshot every
+    50ms over ONE persistent connection, instead of the client re-fetching
+    /viz/status on a timer. Lower latency, no repeated connection overhead.
+    """
+    async def generate():
+        while True:
+            yield f"data: {json.dumps(_collect_viz_status())}\n\n"
+            await asyncio.sleep(0.05)
+
+    return StreamingResponse(generate(), media_type="text/event-stream")
+
+
+@app.get("/viz/bench")
+async def viz_bench(request: Request, endpoint: str, n: int = 10):
+    """
+    Server-side burst runner: the SERVER fires N concurrent requests to itself
+    (via httpx, unlimited connections), instead of the browser doing it with
+    `fetch()` — browsers cap concurrent connections per origin (commonly ~6),
+    which throttles a burst test long before the server's own threadpool does.
+    This endpoint sidesteps that entirely: the button click is one request,
+    the actual burst happens server-side.
+    """
+    n = max(1, min(500, n))
+    if not endpoint.startswith("/"):
+        return {"error": "endpoint must start with '/'"}
+
+    url = str(request.base_url).rstrip("/") + endpoint
+    limits = httpx.Limits(max_connections=None, max_keepalive_connections=None)
+
+    async def one(client: httpx.AsyncClient) -> float:
+        t0 = time.perf_counter()
+        try:
+            await client.get(url, timeout=120)
+        except httpx.HTTPError:
+            pass
+        return time.perf_counter() - t0
+
+    async with httpx.AsyncClient(limits=limits) as client:
+        t_start = time.perf_counter()
+        times = await asyncio.gather(*(one(client) for _ in range(n)))
+        total = time.perf_counter() - t_start
+
+    times_sorted = sorted(times)
+    return {
+        "endpoint": endpoint,
+        "n": n,
+        "total_seconds": total,
+        "min": times_sorted[0],
+        "median": times_sorted[len(times_sorted) // 2],
+        "avg": sum(times) / len(times),
+        "max": times_sorted[-1],
+    }
 
 
 # ─────────────────────────────────────────────

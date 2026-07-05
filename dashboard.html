@@ -1,0 +1,425 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>FastAPI Thread/Pool Live Visualizer</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --surface-1:      #fcfcfb;
+    --page:           #f9f9f7;
+    --text-primary:   #0b0b0b;
+    --text-secondary: #52514e;
+    --muted:          #898781;
+    --gridline:       #e1e0d9;
+    --border:         rgba(11,11,11,0.10);
+    --status-good:    #0ca30c;
+    --status-warning: #fab219;
+    --status-critical:#d03b3b;
+    --cell-idle-bg:   #eeede8;
+    --cell-empty-bg:  #f9f9f7;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --surface-1:      #1a1a19;
+      --page:           #0d0d0d;
+      --text-primary:   #ffffff;
+      --text-secondary: #c3c2b7;
+      --muted:          #898781;
+      --gridline:       #2c2c2a;
+      --border:         rgba(255,255,255,0.10);
+      --status-good:    #0ca30c;
+      --status-warning: #fab219;
+      --status-critical:#e66767;
+      --cell-idle-bg:   #262623;
+      --cell-empty-bg:  #141413;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--page);
+    color: var(--text-primary);
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    padding: 24px;
+  }
+  .wrap { max-width: 980px; margin: 0 auto; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .subtitle { color: var(--text-secondary); font-size: 13px; margin: 0 0 20px; }
+  .card {
+    background: var(--surface-1);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 18px 20px;
+    margin-bottom: 16px;
+  }
+  .card-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    margin-bottom: 12px;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .card-title { font-size: 14px; font-weight: 600; }
+  .card-sub { font-size: 12px; color: var(--text-secondary); }
+  .stat-row { display: flex; gap: 20px; align-items: baseline; }
+  .stat-num {
+    font-size: 30px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+  .stat-label { font-size: 12px; color: var(--muted); }
+  .dot {
+    display: inline-block;
+    width: 9px; height: 9px;
+    border-radius: 50%;
+    background: var(--status-good);
+    margin-right: 6px;
+    animation: pulse 1.4s ease-in-out infinite;
+  }
+  @keyframes pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.35; }
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(26px, 1fr));
+    gap: 4px;
+    margin-top: 4px;
+  }
+  .cell {
+    aspect-ratio: 1;
+    border-radius: 4px;
+    background: var(--cell-empty-bg);
+    border: 1px solid var(--gridline);
+    transition: background-color 120ms ease;
+  }
+  .cell.idle { background: var(--cell-idle-bg); }
+  .cell.busy { background: var(--status-good); border-color: var(--status-good); }
+  .legend {
+    display: flex; gap: 16px; margin-top: 12px; font-size: 12px; color: var(--text-secondary);
+    flex-wrap: wrap;
+  }
+  .legend-item { display: flex; align-items: center; gap: 6px; }
+  .legend-swatch { width: 12px; height: 12px; border-radius: 3px; border: 1px solid var(--gridline); }
+  .warn-banner {
+    display: none;
+    background: var(--status-warning);
+    color: #1a1a19;
+    font-size: 13px;
+    font-weight: 600;
+    padding: 8px 14px;
+    border-radius: 8px;
+    margin-bottom: 16px;
+  }
+  .warn-banner.show { display: block; }
+  .queued-badge {
+    display: inline-block;
+    background: var(--status-warning);
+    color: #1a1a19;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 4px 10px;
+    border-radius: 999px;
+    margin-bottom: 8px;
+  }
+  code { background: var(--cell-idle-bg); padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+
+  .control-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 14px;
+  }
+  .control-row label {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+  select, input[type="number"], input[type="text"] {
+    background: var(--page);
+    color: var(--text-primary);
+    border: 1px solid var(--gridline);
+    border-radius: 6px;
+    padding: 7px 9px;
+    font-size: 13px;
+    font-family: inherit;
+  }
+  input[type="number"] { width: 90px; }
+  input[type="text"] { width: 200px; }
+  button#sendBtn {
+    background: var(--status-good);
+    color: #ffffff;
+    border: none;
+    border-radius: 6px;
+    padding: 9px 18px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button#sendBtn:disabled { opacity: 0.6; cursor: default; }
+  .result-box {
+    margin-top: 14px;
+    padding: 12px 14px;
+    background: var(--page);
+    border: 1px solid var(--gridline);
+    border-radius: 8px;
+    font-size: 13px;
+    line-height: 1.6;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>FastAPI Thread / Pool Live Visualizer</h1>
+  <p class="subtitle">Nhận dữ liệu real-time qua SSE (<code>/viz/stream</code>). Chọn endpoint + số lượng request bên dưới rồi bấm Gửi để xem thread bật/tắt trực tiếp.</p>
+
+  <div class="card">
+    <div class="card-head">
+      <div class="card-title">Control panel — tự bắn request</div>
+      <div class="card-sub">Chọn endpoint, số request đồng thời, bấm Gửi</div>
+    </div>
+    <div class="control-row">
+      <label>Endpoint
+        <select id="endpointSelect">
+          <option value="/sync">/sync — I/O-bound, def (threadpool 40)</option>
+          <option value="/async">/async — I/O-bound, async def</option>
+          <option value="/cpu/sync">/cpu/sync — CPU-bound, def</option>
+          <option value="/cpu/async-blocking">/cpu/async-blocking — anti-pattern (chặn event loop)</option>
+          <option value="/cpu/async-offload">/cpu/async-offload — CPU-bound, offload đúng cách</option>
+          <option value="/cpu-np/sync">/cpu-np/sync — numpy, def</option>
+          <option value="/cpu-np/async-blocking">/cpu-np/async-blocking — numpy, anti-pattern</option>
+          <option value="/cpu-np/async-offload">/cpu-np/async-offload — numpy, offload</option>
+          <option value="/sync/tracked">/sync/tracked</option>
+          <option value="/async/tracked">/async/tracked</option>
+          <option value="custom">Khác... (tự nhập đường dẫn)</option>
+        </select>
+      </label>
+      <label id="customWrap" style="display:none">Đường dẫn
+        <input type="text" id="customEndpoint" placeholder="/duong-dan">
+      </label>
+      <label>Số request đồng thời
+        <input type="number" id="nInput" value="10" min="1" max="500">
+      </label>
+      <button id="sendBtn">Bắn request</button>
+    </div>
+    <div id="resultBox" class="result-box" style="display:none"></div>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <div class="card-title">Probe request — kiểm tra phản hồi khi thread/event loop đang bị chiếm</div>
+      <div class="card-sub">Bắn 1 request độc lập trong lúc ô trên đang chạy, xem nó có bị chậm lại không</div>
+    </div>
+    <div class="control-row">
+      <label>Endpoint probe
+        <select id="probeSelect">
+          <option value="/async">/async — bình thường mất 2s</option>
+          <option value="/sync">/sync — bình thường mất 2s</option>
+          <option value="/stats">/stats — phản hồi tức thì (không sleep)</option>
+          <option value="custom">Khác... (tự nhập đường dẫn)</option>
+        </select>
+      </label>
+      <label id="probeCustomWrap" style="display:none">Đường dẫn
+        <input type="text" id="probeCustomEndpoint" placeholder="/duong-dan">
+      </label>
+      <button id="probeBtn">Gửi probe</button>
+    </div>
+    <div id="probeResultBox" class="result-box" style="display:none"></div>
+  </div>
+
+  <div id="anyioWarn" class="warn-banner">⚠ anyio threadpool sắp bão hoà — request `def` mới sẽ phải xếp hàng chờ</div>
+
+  <div class="card">
+    <div class="card-head">
+      <div class="card-title"><span class="dot"></span>Event loop (1 thread)</div>
+      <div class="card-sub">Toàn bộ request (async lẫn def) đều đi qua đây trước khi rẽ nhánh</div>
+    </div>
+    <div class="stat-row">
+      <div>
+        <div class="stat-num" id="inflightNum">0</div>
+        <div class="stat-label">request đang in-flight</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <div class="card-title">anyio threadpool — dùng cho endpoint <code>def</code> (/sync, /cpu/sync...)</div>
+      <div class="card-sub" id="anyioSub">0 / 40 bận</div>
+    </div>
+    <div class="grid" id="anyioGrid"></div>
+    <div class="legend">
+      <div class="legend-item"><span class="legend-swatch" style="background:var(--status-good)"></span>Đang bận (busy)</div>
+      <div class="legend-item"><span class="legend-swatch" style="background:var(--cell-idle-bg)"></span>Idle (đã tạo, đang chờ việc)</div>
+      <div class="legend-item"><span class="legend-swatch" style="background:var(--cell-empty-bg)"></span>Chưa tạo (còn năng lực dự phòng)</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <div class="card-title">asyncio default executor — dùng cho <code>run_in_executor(None, ...)</code> / <code>asyncio.to_thread</code></div>
+      <div class="card-sub" id="execSub">0 / 0 đang chạy</div>
+    </div>
+    <div id="execQueued" class="queued-badge" style="display:none"></div>
+    <div class="grid" id="execGrid"></div>
+    <div class="legend">
+      <div class="legend-item"><span class="legend-swatch" style="background:var(--status-good)"></span>Đang chạy thật (running)</div>
+      <div class="legend-item"><span class="legend-swatch" style="background:var(--cell-idle-bg)"></span>Idle (thread rảnh)</div>
+      <div class="legend-item"><span class="legend-swatch" style="background:var(--cell-empty-bg)"></span>Chưa tạo</div>
+      <div class="legend-item"><span class="legend-swatch" style="background:var(--status-warning)"></span>Đã nộp, đang xếp hàng chờ thread (queued)</div>
+    </div>
+  </div>
+</div>
+
+<script>
+function renderGrid(el, total, busyCount, spawnedCount) {
+  el.innerHTML = "";
+  const n = Math.max(total, spawnedCount, 1);
+  for (let i = 0; i < n; i++) {
+    const cell = document.createElement("div");
+    if (i < busyCount) {
+      cell.className = "cell busy";
+    } else if (i < spawnedCount) {
+      cell.className = "cell idle";
+    } else {
+      cell.className = "cell";
+    }
+    el.appendChild(cell);
+  }
+}
+
+function render(data) {
+  document.getElementById("inflightNum").textContent = data.event_loop.in_flight;
+
+  const a = data.anyio_pool;
+  document.getElementById("anyioSub").textContent = `${a.busy} / ${a.total_tokens} bận (đã tạo ${a.spawned} thread)`;
+  renderGrid(document.getElementById("anyioGrid"), a.total_tokens, a.busy, a.spawned);
+  document.getElementById("anyioWarn").className = "warn-banner" + (a.busy / a.total_tokens >= 0.9 ? " show" : "");
+
+  const e = data.executor_pool;
+  const execTotal = e.max_workers || e.spawned || 0;
+  document.getElementById("execSub").textContent = execTotal
+    ? `${e.running} / ${execTotal} đang chạy thật (đã tạo ${e.spawned} thread)`
+    : "chưa được khởi tạo (chưa có request nào dùng run_in_executor)";
+  renderGrid(document.getElementById("execGrid"), execTotal, e.running, e.spawned);
+
+  const queuedEl = document.getElementById("execQueued");
+  if (e.queued > 0) {
+    queuedEl.style.display = "inline-block";
+    queuedEl.textContent = `⏳ ${e.queued} request đã nộp việc, đang xếp hàng chờ thread trống (pool chỉ có ${execTotal})`;
+  } else {
+    queuedEl.style.display = "none";
+  }
+}
+
+// ── Control panel: tự bắn N request đồng thời vào endpoint được chọn ──────
+const endpointSelect = document.getElementById("endpointSelect");
+const customWrap = document.getElementById("customWrap");
+const customEndpoint = document.getElementById("customEndpoint");
+const sendBtn = document.getElementById("sendBtn");
+const resultBox = document.getElementById("resultBox");
+
+endpointSelect.addEventListener("change", () => {
+  customWrap.style.display = endpointSelect.value === "custom" ? "flex" : "none";
+});
+
+sendBtn.addEventListener("click", async () => {
+  const endpoint = endpointSelect.value === "custom"
+    ? customEndpoint.value.trim()
+    : endpointSelect.value;
+  const n = Math.max(1, Math.min(500, parseInt(document.getElementById("nInput").value, 10) || 1));
+  if (!endpoint) return;
+
+  sendBtn.disabled = true;
+  sendBtn.textContent = `Đang chạy ${n} request trên server...`;
+  resultBox.style.display = "block";
+  resultBox.textContent = `Server đang tự bắn ${n} request đồng thời tới ${endpoint}...`;
+
+  // Nút này chỉ gửi ĐÚNG 1 request tới /viz/bench — server tự bắn N request
+  // bằng httpx (không giới hạn connection như trình duyệt), nên không bị
+  // nghẽn bởi giới hạn ~6 connection/origin của browser.
+  try {
+    const res = await fetch(`/viz/bench?endpoint=${encodeURIComponent(endpoint)}&n=${n}`, { cache: "no-store" });
+    const data = await res.json();
+    if (data.error) {
+      resultBox.textContent = "Lỗi: " + data.error;
+    } else {
+      const sec = (s) => s.toFixed(3) + "s";
+      resultBox.innerHTML =
+        `<b>${data.n} request → <code>${data.endpoint}</code></b> (server tự bắn qua httpx)<br>` +
+        `Tổng thời gian (toàn bộ ${data.n} request xong): <b>${sec(data.total_seconds)}</b><br>` +
+        `Min: ${sec(data.min)} · Median: ${sec(data.median)} · Avg: ${sec(data.avg)} · Max: ${sec(data.max)}`;
+    }
+  } catch (e) {
+    resultBox.textContent = "Lỗi khi gọi /viz/bench: " + e;
+  }
+
+  sendBtn.disabled = false;
+  sendBtn.textContent = "Bắn request";
+});
+
+// ── Probe request: bắn 1 request độc lập để kiểm tra xem nó có bị delay
+// bởi tải đang chạy ở ô trên không (đây là fetch() thẳng từ trình duyệt —
+// chỉ 1 request nên không đụng giới hạn connection/origin) ─────────────────
+const probeSelect = document.getElementById("probeSelect");
+const probeCustomWrap = document.getElementById("probeCustomWrap");
+const probeCustomEndpoint = document.getElementById("probeCustomEndpoint");
+const probeBtn = document.getElementById("probeBtn");
+const probeResultBox = document.getElementById("probeResultBox");
+
+probeSelect.addEventListener("change", () => {
+  probeCustomWrap.style.display = probeSelect.value === "custom" ? "flex" : "none";
+});
+
+probeBtn.addEventListener("click", async () => {
+  const endpoint = probeSelect.value === "custom"
+    ? probeCustomEndpoint.value.trim()
+    : probeSelect.value;
+  if (!endpoint) return;
+
+  probeBtn.disabled = true;
+  probeBtn.textContent = "Đang chờ phản hồi...";
+  probeResultBox.style.display = "block";
+  probeResultBox.textContent = `Đã gửi tới ${endpoint}, đang chờ...`;
+
+  const t0 = performance.now();
+  try {
+    const res = await fetch(endpoint, { cache: "no-store" });
+    const elapsed = (performance.now() - t0) / 1000;
+    const body = await res.text();
+    probeResultBox.innerHTML =
+      `<b>Probe → <code>${endpoint}</code></b><br>` +
+      `Thời gian phản hồi: <b>${elapsed.toFixed(3)}s</b><br>` +
+      `<span style="color:var(--text-secondary)">${body.slice(0, 200)}</span>`;
+  } catch (e) {
+    const elapsed = (performance.now() - t0) / 1000;
+    probeResultBox.textContent = `Lỗi sau ${elapsed.toFixed(3)}s: ${e}`;
+  }
+
+  probeBtn.disabled = false;
+  probeBtn.textContent = "Gửi probe";
+});
+
+// SSE: server tự đẩy snapshot mới mỗi 50ms qua 1 connection duy nhất — không
+// phải client tự fetch lặp lại. Chú ý: connection này tự nó luôn cộng 1 vào
+// "in_flight" (chính request /viz/stream đang mở), là bình thường.
+let statusText = document.title;
+const es = new EventSource("/viz/stream");
+es.onmessage = (ev) => {
+  render(JSON.parse(ev.data));
+};
+es.onerror = () => {
+  // Nếu server đang bị /cpu/async-blocking chiếm event loop, luồng SSE này
+  // cũng bị treo — đúng là hiện tượng đang nghiên cứu, không phải lỗi.
+  document.title = "⏳ " + statusText;
+};
+es.onopen = () => {
+  document.title = statusText;
+};
+</script>
+</body>
+</html>

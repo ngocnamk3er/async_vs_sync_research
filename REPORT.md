@@ -118,6 +118,107 @@ Cả 3 pattern đều ~2.2s — giống hệt phần trên.
 
 ---
 
+## 5. Kiến trúc stack ASGI & mô hình triển khai (WSGI vs ASGI, process vs thread)
+
+### 5.1. FastAPI thực chất không tự quản lý concurrency — mọi thứ đến từ 3 lớp bên dưới
+
+Xác nhận trực tiếp qua source code cài đặt trong `.venv` (không phải suy đoán):
+
+```
+┌─────────────────────────────────────────────────┐
+│ FastAPI        → validate input/output, docs...  │  (không có logic concurrency riêng)
+├─────────────────────────────────────────────────┤
+│ Starlette      → routing, request/response       │  (gọi anyio khi thấy endpoint là `def`)
+├─────────────────────────────────────────────────┤
+│ anyio          → 40-thread pool (CapacityLimiter) │  ← "40 thread" nằm ở ĐÂY
+├─────────────────────────────────────────────────┤
+│ asyncio        → event loop (1 thread duy nhất)   │  ← "1 thread quản lý event loop" nằm ở ĐÂY
+│ (thư viện chuẩn của Python, không phải bên thứ 3) │
+├─────────────────────────────────────────────────┤
+│ uvicorn        → ASGI server, KHỞI ĐỘNG & CHẠY    │  (nhận request từ mạng, đẩy vào asyncio loop)
+│                  event loop đó, accept connection │
+└─────────────────────────────────────────────────┘
+```
+
+**Bằng chứng cụ thể (đã kiểm tra trực tiếp trong package cài đặt):**
+
+- `anyio/_backends/_asyncio.py:3038` — hardcode `CapacityLimiter(40)`:
+  ```python
+  @classmethod
+  def current_default_thread_limiter(cls) -> CapacityLimiter:
+      try:
+          return _default_thread_limiter.get()
+      except LookupError:
+          limiter = CapacityLimiter(40)   # ← số 40 nằm ở đây, không phải Starlette hay FastAPI tự định nghĩa
+          _default_thread_limiter.set(limiter)
+          return limiter
+  ```
+- `fastapi` package metadata: `Requires: pydantic, starlette` — không tự có engine xử lý request nào.
+- `starlette` package metadata: `Requires: anyio` — mọi hành vi threadpool cho endpoint `def` (qua `run_in_threadpool`) đều là **anyio** thực thi, Starlette chỉ gọi tới.
+- `asyncio` là **thư viện chuẩn của Python**, không phải dependency ngoài — bất kỳ chương trình Python nào dùng `asyncio.run(...)` (kể cả không liên quan gì web) đều chạy theo đúng mô hình 1-thread-event-loop này.
+- `uvicorn` chỉ đóng vai trò **khởi động & vận hành** event loop đó — nghe socket, accept connection, đẩy request vào ASGI app (Starlette/FastAPI).
+
+**Hệ quả quan trọng:** vì FastAPI không viết ra bất kỳ cơ chế concurrency nào, **mọi con số đo được trong nghiên cứu này (threadpool 40, hành vi 1 event loop, giới hạn CapacityLimiter...) áp dụng cho BẤT KỲ framework ASGI nào dùng chung anyio + uvicorn** — không riêng FastAPI (ví dụ: Starlette trần, Litestar).
+
+### 5.2. FastAPI/uvicorn mặc định chỉ chạy **1 tiến trình**
+
+Xác nhận qua `uvicorn --help`:
+```
+--workers INTEGER   Number of worker processes. Defaults to the
+                     $WEB_CONCURRENCY environment variable if available, or 1.
+```
+→ Toàn bộ số liệu ở mục 1-4 của báo cáo này (threadpool 40, GIL, `pidstat` %CPU...) đều đo trên **đúng 1 process** (mặc định). Muốn chạy đa tiến trình:
+```bash
+uvicorn app:app --workers 4
+# hoặc dùng Gunicorn làm process manager:
+gunicorn app:app -k uvicorn.workers.UvicornWorker --workers 4
+```
+
+**Kiểm tra source `uvicorn/supervisors/multiprocess.py` và `_subprocess.py`:** khi dùng `--workers N`, uvicorn **bind socket đúng 1 lần ở process cha**, sau đó fork N process con **cùng gọi `accept()` trên chung 1 socket đó** — KHÔNG dùng `SO_REUSEPORT`. Điều này giải thích thực nghiệm ở mục 5.4 bên dưới: việc phân phối connection giữa các process phụ thuộc vào lịch trình của kernel (ai gọi `accept()` được đánh thức trước), không đảm bảo chia đều tuyệt đối khi có burst nhiều connection cùng lúc.
+
+**Hệ quả với biến global trong code:** mỗi process có bộ nhớ **hoàn toàn riêng biệt**. Biến `_active` dict trong `app.py` (dùng cho endpoint `/stats`) chỉ đúng khi chạy **1 process** — nếu bật `--workers > 1`, mỗi request có thể rơi vào process khác nhau, `/stats` sẽ chỉ đếm được request của process xử lý nó, **không phản ánh đúng tổng toàn hệ thống**. Muốn đếm đúng khi multi-process, phải dùng bộ đếm dùng chung ngoài process (Redis, DB...).
+
+### 5.3. So sánh 3 mô hình triển khai — WSGI (Django cổ điển) vs ASGI (FastAPI) vs lai (Django ASGI qua Gunicorn)
+
+| Model | Concurrency limit | CPU-bound có tận dụng đa nhân? | Phù hợp cho |
+|---|---|---|---|
+| **Django + Gunicorn sync workers** | = số worker process (thường `2×core + 1`) | **Có** (mỗi process 1 GIL riêng) | Workload đồng đều, không cần giữ nhiều connection lâu |
+| **FastAPI + uvicorn** (asyncio, 1 process) | Event loop: rất cao (giới hạn bởi RAM); threadpool sync: 40 | **Không** (mọi thread chung 1 GIL trong cùng process) | I/O-bound, cần giữ nhiều connection lâu (SSE, WebSocket) |
+| **Gunicorn + UvicornWorker** (Django ASGI hoặc FastAPI đa-process) | Kết hợp cả 2: N process × (1 event loop + 1 threadpool riêng mỗi process) | **Có** (giữa các process, nhờ GIL riêng mỗi process), **Không** (trong cùng 1 process, vẫn chung GIL) | Cần cả throughput cao lẫn khả năng giữ nhiều connection |
+
+**Giải thích từng dòng:**
+
+- **Django + Gunicorn (WSGI, sync worker mặc định):** không có event loop, không có threadpool nội bộ (trừ khi đổi `--worker-class gthread`). Mỗi worker là **1 OS process riêng, xử lý đúng 1 request tại 1 thời điểm, block hoàn toàn**. Vì mỗi process có GIL độc lập, N worker chạy CPU-bound sẽ dùng thật N core (không bị nghẽn GIL như thread trong cùng process). Đánh đổi: tốn RAM hơn (mỗi process load riêng toàn bộ ứng dụng), và concurrency bị giới hạn cứng bằng đúng số worker — không thể giữ hàng trăm connection đồng thời như async.
+- **FastAPI + uvicorn (ASGI, 1 process):** đúng mô hình đã đo suốt báo cáo này — 1 event loop chịu được rất nhiều connection đồng thời (giới hạn bởi RAM, không phải số thread), threadpool 40 dành riêng cho endpoint `def`. CPU-bound thuần Python **không** tận dụng được nhiều core (đã chứng minh bằng `pidstat`: 8 thread chỉ dùng ~102% CPU).
+- **Gunicorn + UvicornWorker:** kết hợp — Gunicorn làm process manager fork N process, **mỗi process lại tự chạy 1 event loop uvicorn + 1 threadpool anyio riêng bên trong**. Scale ngang tốt (nhiều core, nhiều connection), nhưng vẫn giữ nguyên giới hạn GIL **trong phạm vi 1 process** — muốn CPU-bound tận dụng đa nhân phải dựa vào việc có N process, không phải nhờ event loop hay threadpool.
+
+### 5.4. Thực nghiệm: chạy FastAPI với 2 worker process, test 81 request `/sync` đồng thời
+
+Restart server bằng `uvicorn app:app --port 8001 --workers 2` (2 process, mỗi process 1 threadpool 40 thread riêng → tổng lý thuyết 80 "chỗ").
+
+Bắn 81 request đồng thời tới `/sync` (mỗi request giữ thread ~2s):
+
+| Kết quả | Số lượng |
+|---|---|
+| Xong ở ~2.0s (được cấp thread ngay) | 78 request |
+| Xong ở ~3.98s (phải xếp hàng thêm 1 chu kỳ) | 3 request |
+| **Tổng thời gian** | **~4.02s** |
+
+**Điều bất ngờ:** lý thuyết dư đúng 1 request (81 − 80 = 1) nên chỉ 1 request phải chờ, nhưng thực tế **3 request** bị chờ. Nguyên nhân: 2 process không nhận connection đều nhau tuyệt đối (ví dụ process A nhận ~43, process B nhận ~38) — vì cơ chế accept() dùng chung 1 socket (mục 5.2), threadpool của 2 process **hoàn toàn độc lập, không "mượn" chỗ trống của nhau được**. Process A đầy (43 > 40 chỗ) vẫn phải chờ dù process B còn dư rất nhiều thread rảnh.
+
+### 5.5. Cách phân bố đều hơn giữa các worker process
+
+| Cách | Cơ chế | Ưu điểm | Nhược điểm |
+|---|---|---|---|
+| **Reverse proxy** (Nginx/HAProxy) đứng trước N process, mỗi process 1 port riêng | Proxy chủ động dùng thuật toán `least_conn`/`round-robin` để chọn backend | Kiểm soát được chính xác thuật toán chia tải | Thêm 1 lớp hạ tầng, thêm độ trễ nhỏ |
+| **`SO_REUSEPORT`**: chạy N process độc lập, mỗi process tự bind cùng port | Kernel hash theo 4-tuple (IP/port nguồn-đích) để chọn process | Không cần proxy, đơn giản hơn | Với traffic từ cùng 1 client (4-tuple ít đa dạng), vẫn có thể lệch |
+| Chấp nhận (traffic thực tế theo thời gian) | Không cần làm gì | Với traffic rải đều theo thời gian (không phải burst), phân phối tự hội tụ về đều | Không kiểm soát được worst-case burst |
+| **Tăng `total_tokens` của 1 CapacityLimiter trong 1 process** thay vì tăng số process | 1 pool dùng chung, không có ranh giới process | Không bao giờ bị lệch phân phối vì chỉ có 1 pool duy nhất | Không tận dụng được nhiều core cho CPU-bound (vẫn chung 1 GIL) |
+
+**Kết luận mục 5:** FastAPI/Starlette/anyio/asyncio/uvicorn là 4 lớp tách bạch, mỗi lớp chịu trách nhiệm 1 phần cụ thể (routing, threadpool, event loop, network I/O) — hiểu rõ ranh giới này giúp biết chính xác nên chỉnh gì (tăng `CapacityLimiter`, tăng `--workers`, hay đổi hẳn sang mô hình process như Gunicorn) khi gặp vấn đề nghẽn concurrency, thay vì đoán mò.
+
+---
+
 ## Phụ lục: endpoint đã thêm vào `app.py`
 
 | Endpoint | Ý nghĩa |
