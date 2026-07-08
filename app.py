@@ -34,8 +34,13 @@ import threading
 import anyio
 import httpx
 import numpy as np
+import psutil
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, StreamingResponse
+
+_process = psutil.Process(os.getpid())
+_process.cpu_percent(interval=None)  # first call primes the baseline (always returns 0.0)
+psutil.cpu_percent(interval=None)    # same priming for the system-wide reading
 
 try:
     # Internal anyio state that holds the actual worker Thread objects for the
@@ -64,6 +69,13 @@ _executor_running_lock = threading.Lock()
 import concurrent.futures
 
 _default_executor = concurrent.futures.ThreadPoolExecutor(thread_name_prefix="asyncio")
+
+# Separate, dedicated pool for the "real multi-core" comparison endpoint.
+# Unlike ThreadPoolExecutor, each worker here is its own OS PROCESS with its
+# own GIL — pure-Python CPU-bound work actually parallelizes across cores.
+# max_workers left at its default (os.cpu_count() — one worker per core).
+_process_executor = concurrent.futures.ProcessPoolExecutor()
+_process_active = {"submitted": 0}  # requests currently awaiting work on _process_executor
 
 
 def _run_and_count(fn, *args):
@@ -181,6 +193,24 @@ async def cpu_async_offload():
     return {"message": "cpu async-offload done"}
 
 
+@app.get("/cpu/async-offload-process")
+async def cpu_async_offload_process():
+    """
+    Same CPU-bound work, offloaded to a ProcessPoolExecutor instead of a
+    ThreadPoolExecutor. Each worker is a separate OS process with its own
+    GIL — a burst of N concurrent requests here should show REAL multi-core
+    speedup (pidstat total CPU ~N*100%), unlike /cpu/async-offload which
+    stays pinned near ~100% total regardless of N.
+    """
+    loop = asyncio.get_event_loop()
+    _process_active["submitted"] += 1
+    try:
+        await loop.run_in_executor(_process_executor, cpu_bound_work)
+    finally:
+        _process_active["submitted"] -= 1
+    return {"message": "cpu async-offload-process done"}
+
+
 # ─────────────────────────────────────────────
 # 1c. Same 3 patterns, but CPU-bound work is numpy (releases the GIL)
 # ─────────────────────────────────────────────
@@ -291,7 +321,40 @@ def sse_sync_true():
 @app.get("/viz")
 async def viz_page():
     """Live dashboard: event loop, anyio threadpool, asyncio default executor."""
-    return FileResponse(os.path.join(os.path.dirname(__file__), "dashboard.html"))
+    return FileResponse(
+        os.path.join(os.path.dirname(__file__), "dashboard.html"),
+        headers={"Cache-Control": "no-store"},  # dashboard.html changes often during dev — never cache it
+    )
+
+
+_process_psutil_cache: dict[int, psutil.Process] = {}  # pid -> psutil handle, for per-process cpu_percent
+
+
+def _collect_process_pool_workers() -> list[dict]:
+    """
+    ProcessPoolExecutor has no `._threads` like ThreadPoolExecutor — its
+    workers are real OS processes (`._processes`, pid -> multiprocessing
+    Process). We use psutil per-pid to see actual CPU usage of each one,
+    which is also how we visually prove they run on separate cores.
+    """
+    result = []
+    for pid, proc in list(_process_executor._processes.items()):
+        if not proc.is_alive():
+            continue
+        ps_proc = _process_psutil_cache.get(pid)
+        if ps_proc is None:
+            try:
+                ps_proc = psutil.Process(pid)
+                ps_proc.cpu_percent(interval=None)  # prime baseline
+            except psutil.NoSuchProcess:
+                continue
+            _process_psutil_cache[pid] = ps_proc
+        try:
+            cpu = ps_proc.cpu_percent(interval=None)
+        except psutil.NoSuchProcess:
+            continue
+        result.append({"pid": pid, "cpu_percent": cpu, "busy": cpu > 5.0})
+    return result
 
 
 def _collect_viz_status() -> dict:
@@ -320,8 +383,28 @@ def _collect_viz_status() -> dict:
     executor_threads = list(getattr(_default_executor, "_threads", []) or [])
     executor_max = _default_executor._max_workers
 
+    mem = _process.memory_info()
+    vm = psutil.virtual_memory()
+
     return {
         "event_loop": {"in_flight": _inflight["count"]},
+        "resources": {
+            "process": {
+                # % of ONE core; can exceed 100 when multiple cores are truly
+                # used in parallel (e.g. numpy releasing the GIL) — this is
+                # the same number `pidstat` reported throughout the research.
+                "cpu_percent": _process.cpu_percent(interval=None),
+                "rss_mb": mem.rss / (1024 * 1024),
+                "num_threads": _process.num_threads(),
+            },
+            "system": {
+                "cpu_percent": psutil.cpu_percent(interval=None),
+                "cpu_count": psutil.cpu_count(),
+                "memory_percent": vm.percent,
+                "memory_used_mb": (vm.total - vm.available) / (1024 * 1024),
+                "memory_total_mb": vm.total / (1024 * 1024),
+            },
+        },
         "anyio_pool": {
             "total_tokens": int(limiter.total_tokens),
             "spawned": len(anyio_threads),
@@ -339,6 +422,12 @@ def _collect_viz_status() -> dict:
                 for t in executor_threads
                 if t and t.is_alive()
             ],
+        },
+        "process_pool": {
+            "max_workers": _process_executor._max_workers,
+            "spawned": len(_process_executor._processes),
+            "submitted": _process_active["submitted"],
+            "processes": _collect_process_pool_workers(),
         },
     }
 

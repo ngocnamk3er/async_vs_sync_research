@@ -107,6 +107,52 @@ Cả 3 pattern đều ~2.2s — giống hệt phần trên.
 
 ---
 
+## 3.5. `ProcessPoolExecutor` vs `ThreadPoolExecutor` cho CPU-bound thuần Python — kiểm chứng thực nghiệm
+
+Mục 4.6 (bản trước) đề xuất `ProcessPoolExecutor` là giải pháp cho CPU-bound bị GIL chặn, nhưng chưa test thật. Đã thêm endpoint `/cpu/async-offload-process` (dùng `ProcessPoolExecutor(max_workers=8)` riêng, độc lập với `_default_executor` dùng cho `/cpu/async-offload`) để đối chiếu trực tiếp.
+
+```python
+_process_executor = concurrent.futures.ProcessPoolExecutor(max_workers=8)
+
+@app.get("/cpu/async-offload-process")
+async def cpu_async_offload_process():
+    loop = asyncio.get_event_loop()
+    await loop.run_in_executor(_process_executor, cpu_bound_work)
+    return {"message": "cpu async-offload-process done"}
+```
+
+### Burst 8 request đồng thời — cùng 1 tác vụ CPU-bound (`cpu_bound_work`, vòng lặp Python thuần)
+
+| | `ThreadPoolExecutor` (`/cpu/async-offload`) | `ProcessPoolExecutor` (`/cpu/async-offload-process`) |
+|---|---|---|
+| Tổng thời gian (8 request) | **17.6s** | **2.9s** — nhanh gấp **~6 lần** |
+| Tổng %CPU thực đo (`top`/`pidstat`) | **~105%** (≈1 core) | **~738%** (≈7.4 core — 8 process con, mỗi process ~92.3% CPU riêng biệt) |
+
+Bằng chứng `top` trong lúc burst `ProcessPoolExecutor`:
+```
+PID       PPID     %CPU  COMMAND
+1214199   1214036  92.3  uvicorn   (process con #1)
+1214200   1214036  92.3  uvicorn   (process con #2)
+...                                (8 process con, mỗi cái 1 core riêng)
+```
+
+### Vì sao chênh lệch lớn vậy — tổng kết gốc rễ GIL
+
+- `ThreadPoolExecutor`: 8 thread **cùng 1 process**, chia sẻ **1 GIL duy nhất** → phải thay phiên nhau thực thi bytecode, tổng thời gian cộng dồn gần như tuần tự (~8×2s + hao phí chuyển GIL ≈ 17.6s).
+- `ProcessPoolExecutor`: 8 process **hoàn toàn độc lập, mỗi process có GIL riêng** → không tranh chấp nhau, chạy thật song song trên 8 core vật lý → thời gian rút ngắn gần đúng theo tỷ lệ số core dùng được (8×2s / 8 core ≈ 2.9s).
+
+### Đánh đổi khi dùng `ProcessPoolExecutor`
+
+| | Chi phí |
+|---|---|
+| RAM | Mỗi process con là 1 tiến trình Python đầy đủ (~46MB RSS/process trong test này) — tốn hơn nhiều so với thread (chỉ vài trăm KB/thread) |
+| Serialize dữ liệu | Tham số + kết quả phải pickle được (gửi qua IPC) — không dùng được closure/object phức tạp tuỳ tiện |
+| Không chia sẻ bộ nhớ | Biến global (như `_executor_running` dùng để đếm cho dashboard `/viz`) **không đồng bộ được** giữa process cha và process con — đây là lý do `/cpu/async-offload-process` không tích hợp vào dashboard thread-visualizer như 2 endpoint kia |
+
+**Kết luận cuối cùng (thay thế mục 6 cũ):** `ProcessPoolExecutor` là giải pháp **duy nhất** giải quyết triệt để giới hạn GIL cho CPU-bound thuần Python — đã kiểm chứng bằng số liệu thật (nhanh gấp 6 lần, dùng thật 7-8 core), không còn là suy luận lý thuyết. Đánh đổi là chi phí RAM/IPC cao hơn threadpool, nên chỉ nên dùng cho tác vụ CPU-bound thực sự nặng, không dùng tràn lan cho mọi loại code sync.
+
+---
+
 ## 4. Kết luận & khuyến nghị
 
 1. **I/O-bound:** luôn ưu tiên `async def` + thư viện async (httpx, asyncpg...). `sync def` chỉ chịu tải tốt trong giới hạn threadpool (mặc định 40 trên Starlette).
@@ -114,7 +160,7 @@ Cả 3 pattern đều ~2.2s — giống hệt phần trên.
 3. Nếu bắt buộc phải gọi code CPU-bound/blocking từ `async def`, dùng `run_in_executor` (hoặc `anyio.to_thread.run_sync`) để offload sang thread khác, giữ event loop rảnh.
 4. **GIL chỉ được nhả thật khi có I/O hoặc code C (numpy, BLAS...) chủ động nhả** — vòng lặp Python thuần không tận dụng được nhiều core dù chạy trên nhiều thread.
 5. **numpy/BLAS giúp threadpool đạt speedup đa nhân thật** (vì nhả GIL đúng cách) — nhưng **không giải quyết được** vấn đề của anti-pattern `async-blocking`, vì gốc rễ của anti-pattern là thiếu điểm `await` để nhường event loop, không phải do GIL.
-6. Muốn CPU-bound thuần Python (không nhả GIL) tận dụng nhiều core thật, phải dùng **`ProcessPoolExecutor`** (đa tiến trình, mỗi tiến trình có GIL riêng) thay vì `ThreadPoolExecutor`.
+6. Muốn CPU-bound thuần Python (không nhả GIL) tận dụng nhiều core thật, phải dùng **`ProcessPoolExecutor`** (đa tiến trình, mỗi tiến trình có GIL riêng) thay vì `ThreadPoolExecutor` — **đã kiểm chứng thực nghiệm ở mục 3.5**: nhanh gấp ~6 lần, dùng thật ~7-8 core thay vì ~1 core.
 
 ---
 

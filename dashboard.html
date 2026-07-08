@@ -97,6 +97,28 @@
   }
   .cell.idle { background: var(--cell-idle-bg); }
   .cell.busy { background: var(--status-good); border-color: var(--status-good); }
+  .process-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(90px, 1fr));
+    gap: 6px;
+    margin-top: 4px;
+  }
+  .process-cell {
+    border-radius: 6px;
+    border: 1px solid var(--gridline);
+    background: var(--cell-idle-bg);
+    padding: 6px 8px;
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-secondary);
+  }
+  .process-cell.busy {
+    background: var(--status-good);
+    border-color: var(--status-good);
+    color: #ffffff;
+  }
+  .process-cell .pid { display: block; opacity: 0.8; }
+  .process-cell .cpu { display: block; font-weight: 600; font-size: 13px; }
   .legend {
     display: flex; gap: 16px; margin-top: 12px; font-size: 12px; color: var(--text-secondary);
     flex-wrap: wrap;
@@ -189,7 +211,8 @@
           <option value="/async">/async — I/O-bound, async def</option>
           <option value="/cpu/sync">/cpu/sync — CPU-bound, def</option>
           <option value="/cpu/async-blocking">/cpu/async-blocking — anti-pattern (chặn event loop)</option>
-          <option value="/cpu/async-offload">/cpu/async-offload — CPU-bound, offload đúng cách</option>
+          <option value="/cpu/async-offload">/cpu/async-offload — CPU-bound, offload đúng cách (ThreadPoolExecutor)</option>
+          <option value="/cpu/async-offload-process">/cpu/async-offload-process — CPU-bound, offload qua ProcessPoolExecutor (đa nhân thật)</option>
           <option value="/cpu-np/sync">/cpu-np/sync — numpy, def</option>
           <option value="/cpu-np/async-blocking">/cpu-np/async-blocking — numpy, anti-pattern</option>
           <option value="/cpu-np/async-offload">/cpu-np/async-offload — numpy, offload</option>
@@ -219,7 +242,8 @@
         <select id="cpuEndpointSelect">
           <option value="/cpu/sync">/cpu/sync — def, threadpool anyio (chung pool với /sync)</option>
           <option value="/cpu/async-blocking">/cpu/async-blocking — anti-pattern, chặn event loop</option>
-          <option value="/cpu/async-offload">/cpu/async-offload — offload đúng cách (asyncio executor)</option>
+          <option value="/cpu/async-offload">/cpu/async-offload — offload đúng cách (ThreadPoolExecutor)</option>
+          <option value="/cpu/async-offload-process">/cpu/async-offload-process — offload qua ProcessPoolExecutor (đa nhân thật)</option>
           <option value="/cpu-np/sync">/cpu-np/sync — numpy, def</option>
           <option value="/cpu-np/async-blocking">/cpu-np/async-blocking — numpy, anti-pattern</option>
           <option value="/cpu-np/async-offload">/cpu-np/async-offload — numpy, offload</option>
@@ -272,6 +296,31 @@
 
   <div class="card">
     <div class="card-head">
+      <div class="card-title">CPU & RAM</div>
+      <div class="card-sub">%CPU của process có thể &gt;100% khi nhiều core chạy song song thật (numpy nhả GIL); số hơi dao động vì tự đo từ bên trong process đang bận</div>
+    </div>
+    <div class="stat-row">
+      <div>
+        <div class="stat-num" id="procCpuNum">0%</div>
+        <div class="stat-label">CPU của process (uvicorn)</div>
+      </div>
+      <div>
+        <div class="stat-num" id="procMemNum">0 MB</div>
+        <div class="stat-label">RAM của process (RSS)</div>
+      </div>
+      <div>
+        <div class="stat-num" id="sysCpuNum">0%</div>
+        <div class="stat-label">CPU toàn hệ thống (<span id="cpuCoreCount">?</span> core)</div>
+      </div>
+      <div>
+        <div class="stat-num" id="sysMemNum">0%</div>
+        <div class="stat-label">RAM toàn hệ thống</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
       <div class="card-title">anyio threadpool — dùng cho endpoint <code>def</code> (/sync, /cpu/sync...)</div>
       <div class="card-sub" id="anyioSub">0 / 40 bận</div>
     </div>
@@ -297,6 +346,18 @@
       <div class="legend-item"><span class="legend-swatch" style="background:var(--status-warning)"></span>Đã nộp, đang xếp hàng chờ thread (queued)</div>
     </div>
   </div>
+
+  <div class="card">
+    <div class="card-head">
+      <div class="card-title">ProcessPoolExecutor — dùng cho <code>/cpu/async-offload-process</code> (né GIL, đa nhân thật)</div>
+      <div class="card-sub" id="processSub">0 / 8 process con đang chạy</div>
+    </div>
+    <div id="processGrid" class="process-grid"></div>
+    <div class="legend">
+      <div class="legend-item"><span class="legend-swatch" style="background:var(--status-good)"></span>Process con đang bận (&gt;5% CPU) — mỗi ô là 1 PID thật, có GIL riêng</div>
+      <div class="legend-item"><span class="legend-swatch" style="background:var(--cell-idle-bg)"></span>Process con còn sống, đang rảnh</div>
+    </div>
+  </div>
 </div>
 
 <script>
@@ -319,6 +380,13 @@ function renderGrid(el, total, busyCount, spawnedCount) {
 function render(data) {
   document.getElementById("inflightNum").textContent = data.event_loop.in_flight;
 
+  const r = data.resources;
+  document.getElementById("procCpuNum").textContent = r.process.cpu_percent.toFixed(0) + "%";
+  document.getElementById("procMemNum").textContent = r.process.rss_mb.toFixed(0) + " MB";
+  document.getElementById("sysCpuNum").textContent = r.system.cpu_percent.toFixed(0) + "%";
+  document.getElementById("cpuCoreCount").textContent = r.system.cpu_count;
+  document.getElementById("sysMemNum").textContent = r.system.memory_percent.toFixed(0) + "%";
+
   const a = data.anyio_pool;
   document.getElementById("anyioSub").textContent = `${a.busy} / ${a.total_tokens} bận (đã tạo ${a.spawned} thread)`;
   renderGrid(document.getElementById("anyioGrid"), a.total_tokens, a.busy, a.spawned);
@@ -337,6 +405,21 @@ function render(data) {
     queuedEl.textContent = `⏳ ${e.queued} request đã nộp việc, đang xếp hàng chờ thread trống (pool chỉ có ${execTotal})`;
   } else {
     queuedEl.style.display = "none";
+  }
+
+  const p = data.process_pool;
+  const busyProcs = p.processes.filter((x) => x.busy).length;
+  document.getElementById("processSub").textContent = `${busyProcs} / ${p.max_workers} process con đang bận (đã tạo ${p.spawned})`;
+  const processGrid = document.getElementById("processGrid");
+  processGrid.innerHTML = "";
+  for (const proc of p.processes) {
+    const cell = document.createElement("div");
+    cell.className = "process-cell" + (proc.busy ? " busy" : "");
+    cell.innerHTML = `<span class="pid">PID ${proc.pid}</span><span class="cpu">${proc.cpu_percent.toFixed(0)}%</span>`;
+    processGrid.appendChild(cell);
+  }
+  if (p.processes.length === 0) {
+    processGrid.innerHTML = '<div style="font-size:12px;color:var(--muted)">Chưa có process con nào (chưa có request nào dùng /cpu/async-offload-process)</div>';
   }
 }
 
