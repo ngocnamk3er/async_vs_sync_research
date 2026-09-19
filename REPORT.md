@@ -26,6 +26,48 @@ Endpoint mô phỏng gọi I/O (DB, API ngoài...) bằng `time.sleep(2)` (sync)
 
 > Lưu ý: dùng Locust để đo bị nhiễu vì bản thân Locust là CPU-bound single-process trên máy này (cảnh báo "CPU usage was too high"). Số liệu tin cậy hơn lấy từ burst `curl` thật + endpoint `/tracked` đếm concurrency.
 
+### 1.3. I/O thật thay vì `time.sleep`: `/sync/real-io`
+
+`/sync` mô phỏng I/O bằng `time.sleep(2)`. Để chắc kết quả không phải do `sleep` "đặc biệt", đã thêm `/sync/real-io`: endpoint `def` gọi `httpx.get()` **sync qua socket thật** tới `/async` của chính server (upstream trả lời sau 2s).
+
+```python
+@app.get("/sync/real-io")
+def sync_real_io(request: Request):
+    url = str(request.base_url).rstrip("/") + "/async"
+    resp = httpx.get(url, timeout=30)
+    return {"message": "sync real-io done", "upstream": resp.json()}
+```
+
+Đo bằng `/viz/bench` (server tự bắn N request đồng thời):
+
+| Số request đồng thời | Tổng thời gian |
+|---|---|
+| 1 | 2.01s |
+| 10 | 2.03s |
+| 40 | 2.10s |
+| 50 | **4.13s** (avg 2.50s, max 4.11s) |
+
+**Vì sao 1 request và 10 request đều ~2s (không cộng dồn):** mỗi request chạy trên 1 thread riêng của threadpool anyio, và lúc chờ socket thì thread đó **nhả GIL** — 10 thread cùng chờ chồng lên nhau thoải mái. Thời gian chỉ tăng khi có thứ bắt request xếp hàng: ở đây là giới hạn 40 thread, nên với n=50, 40 request đầu xong ở ~2s, 10 request còn lại chờ thread rảnh và xong ở ~4s. Kết quả khớp bảng 1.2 (`/sync` cũng ~4.0s cho 50 request) → `time.sleep` và I/O socket thật cho cùng một hành vi.
+
+Hai điểm khác `/sync` khi dùng endpoint này:
+- Mỗi request kéo theo 1 request `/async` chạy trên event loop, nên `in_flight` trên dashboard `/viz` gấp đôi.
+- Upstream chạy trên event loop, nên nếu loop bị đóng băng (ví dụ đang bắn `/cpu/async-blocking`) thì `/sync/real-io` cũng kẹt theo — `/sync` thường thì không.
+
+### 1.4. Sync I/O trong `async def`: GIL được nhả, nhưng event loop vẫn bị chặn
+
+Hai khái niệm hay bị nhầm với nhau:
+
+| | `async def` gọi I/O sync (`time.sleep`, `requests.get`, sync DB driver...) |
+|---|---|
+| **GIL** | **Có nhả** khi chờ OS — thread khác (worker của `def`, executor) vẫn chạy Python bình thường |
+| **Event loop** | **Bị chặn** — loop chỉ có 1 thread, thread đó đang kẹt trong lời gọi sync và không có `await` để quay về loop chuyển sang request khác |
+
+Nhả GIL chỉ giúp thread **khác** chạy; nó không giúp chính thread event loop làm việc khác vì thread đó đang bận chờ. Nguyên nhân là **thiếu điểm `await`**, không phải GIL. Bằng chứng đã đo trong repo: mục 3.4 — numpy nhả GIL thật nhưng `/cpu-np/async-blocking` vẫn tuần tự 100% và chặn `/async` từ 2s lên 4s.
+
+Đối chiếu: cùng lời gọi blocking đó đặt trong `def` (`/sync`, `/sync/real-io`) thì thread bị chặn là thread của threadpool, không phải thread event loop → loop vẫn rảnh. Khi bắt buộc gọi I/O sync từ `async def`, dùng `await asyncio.to_thread(...)` / `run_in_executor`, hoặc tốt hơn là thư viện async (`httpx.AsyncClient`, `asyncpg`...).
+
+> Lưu ý: mục 1.4 là suy ra từ cơ chế + bằng chứng mục 3.4. Chưa có endpoint riêng `async def` + `time.sleep` để đo trực tiếp.
+
 ---
 
 ## 2. CPU-bound (vòng lặp Python thuần): `/cpu/sync` vs `/cpu/async-blocking` vs `/cpu/async-offload`
@@ -270,6 +312,7 @@ Bắn 81 request đồng thời tới `/sync` (mỗi request giữ thread ~2s):
 | Endpoint | Ý nghĩa |
 |---|---|
 | `/sync`, `/async` | I/O-bound cơ bản |
+| `/sync/real-io` | `def` + I/O mạng thật (httpx sync gọi `/async`, 2s) — xem mục 1.3 |
 | `/sync/tracked`, `/async/tracked`, `/stats` | Đo concurrency thực tế đang chạy |
 | `/sse/async`, `/sse/sync-collect`, `/sse/sync-true` | 3 kiểu SSE streaming |
 | `/cpu/sync`, `/cpu/async-blocking`, `/cpu/async-offload` | CPU-bound bằng vòng lặp Python thuần |

@@ -141,6 +141,21 @@ def sync_endpoint():
     return {"message": "sync done", "slept": WORK_SECONDS}
 
 
+@app.get("/sync/real-io")
+def sync_real_io(request: Request):
+    """
+    Like /sync, but the 2s is REAL blocking network I/O instead of time.sleep:
+    a sync httpx call over a real socket to /async on this same server (which
+    answers after 2s). Runs in the anyio thread pool and holds its thread for
+    the whole call; the socket wait releases the GIL, same as any sync client
+    (requests, a sync DB driver...). Note the upstream /async runs on the event
+    loop, so if the loop is frozen (e.g. /cpu/async-blocking) this call stalls too.
+    """
+    url = str(request.base_url).rstrip("/") + "/async"
+    resp = httpx.get(url, timeout=30)
+    return {"message": "sync real-io done", "upstream": resp.json()}
+
+
 @app.get("/async")
 async def async_endpoint():
     """

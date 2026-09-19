@@ -209,6 +209,7 @@
         <select id="endpointSelect">
           <option value="/sync">/sync — I/O-bound, def (threadpool 40)</option>
           <option value="/async">/async — I/O-bound, async def</option>
+          <option value="/sync/real-io">/sync/real-io — def + I/O thật (httpx sync gọi /async, 2s)</option>
           <option value="/cpu/sync">/cpu/sync — CPU-bound, def</option>
           <option value="/cpu/async-blocking">/cpu/async-blocking — anti-pattern (chặn event loop)</option>
           <option value="/cpu/async-offload">/cpu/async-offload — CPU-bound, offload đúng cách (ThreadPoolExecutor)</option>
